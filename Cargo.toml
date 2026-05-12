@@ -1,0 +1,23 @@
+[package]
+name = "lazippy"
+version = "0.0.1"
+edition = "2021"
+description = "Pure-Rust LZMA (Lempel-Ziv-Markov chain Algorithm), part of the 8z umbrella"
+license = "Zlib"
+repository = "https://github.com/JackDanger/lazippy"
+authors = ["Jack Danger Canty"]
+build = "build.rs"
+
+[dependencies]
+thiserror = "1"
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "decode"
+harness = false
+
+[[bench]]
+name = "encode"
+harness = false
