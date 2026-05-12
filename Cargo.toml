@@ -1,18 +1,18 @@
 [package]
-name = "lazippy"
+name = "bzippy2"
 version = "0.1.0"
 edition = "2021"
-description = "Pure-Rust LZMA (Lempel-Ziv-Markov chain Algorithm), part of the 8z umbrella"
+description = "Pure-Rust BZip2 compression, part of the 7zippy umbrella"
 license = "Zlib"
-repository = "https://github.com/JackDanger/lazippy"
+repository = "https://github.com/JackDanger/bzippy2"
 authors = ["Jack Danger Canty"]
 build = "build.rs"
 
 [dependencies]
 thiserror = "1"
-# Phase 1 wrapper backend: lzma-rust2 provides a full pure-Rust LZMA encoder + decoder.
-# Phase 2 will replace this with lazippy's own native range-coder implementation.
-lzma-rust2 = { version = "0.16", features = ["encoder"] }
+# Phase 1 wrapper backend: bzip2 crate v0.6+ uses libbzip2-rs (pure-Rust) by default.
+# Phase 2 will replace this with bzippy2's own native BWT+Huffman implementation.
+bzip2 = "0.6"
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
