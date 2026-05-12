@@ -1,6 +1,6 @@
 [package]
 name = "lazippy"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 description = "Pure-Rust LZMA (Lempel-Ziv-Markov chain Algorithm), part of the 8z umbrella"
 license = "Zlib"
@@ -10,6 +10,9 @@ build = "build.rs"
 
 [dependencies]
 thiserror = "1"
+# Phase 1 wrapper backend: lzma-rust2 provides a full pure-Rust LZMA encoder + decoder.
+# Phase 2 will replace this with lazippy's own native range-coder implementation.
+lzma-rust2 = { version = "0.16", features = ["encoder"] }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }

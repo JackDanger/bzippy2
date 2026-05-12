@@ -13,6 +13,10 @@ pub enum LazippyError {
     #[error("IO error: {0}")]
     Io(#[from] io::Error),
 
+    /// Error from the lzma-rust2 backend (Phase 1).
+    #[error("LZMA backend error: {0}")]
+    Backend(String),
+
     /// The LZMA stream header was malformed.
     #[error("invalid header: {0}")]
     InvalidHeader(String),

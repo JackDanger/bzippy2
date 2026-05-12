@@ -1,7 +1,6 @@
 //! Round-trip integration test: encode → decode → assert equality.
 
 #[test]
-#[ignore = "LZMA not yet implemented (range coder pending)"]
 fn lzma_round_trip() {
     use crate::decode::header::Properties;
     use crate::tests::fixtures;
