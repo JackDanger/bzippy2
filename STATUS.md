@@ -1,23 +1,113 @@
 # bzippy2 STATUS
 
-**Current focus:** native decoder landed (behaviour-exact with libbzip2); encode is still the Phase 1 wrapper.
+**Current focus:** native encoder landed. Its output is byte-identical to libbzip2 on every input measured, and it runs at 0.69-0.74× of C's wall time on text. The native decoder is behaviour-exact with libbzip2.
 
 | Piece | Status |
 |---|---|
-| encoder (wrapper) | ✅ (bzip2 crate backend) |
+| encoder | ✅ native (`src/encode.rs`, `src/sais.rs`), gated through 4 decoders |
+| FFI anchor (libbzip2 C oracle) | ✅ `--features ffi-anchor`, `vendor/bzip2` submodule, `study/ffi-anchor-encode.md` |
 | decoder | ✅ native (`src/decode.rs`), equivalence-tested against the backend |
 | round-trip test | ✅ |
 | decode-equivalence tests | ✅ (`src/tests/decode_equiv.rs`) |
 | oracle (7zz round-trip) | ✅ (via 7zippy layer5) |
 | streaming | ⬜ |
 | decode bench | ✅ (`benches/decode.rs`, `examples/bzdecode.rs`, `scripts/codec_walls.py`) |
-| encode bench | ⬜ |
+| encode bench | ✅ (`benches/encode.rs`, `examples/bzencode.rs` per-section vs C) |
 | fuzz | ⬜ |
 
-**Encode backend:** `bzip2 v0.6` (libbzip2-rs pure-Rust port). It is also the
-reference that the decode-equivalence tests compare against.
+**Reference backend:** `bzip2 v0.6` (libbz2-rs-sys, a pure-Rust port of
+libbzip2). The decode-equivalence tests compare against it, and it is the
+`encode_wrapper` bench baseline. It is no longer on the encode or decode
+path.
 
 Symbols: ⬜ not started, 🟡 in progress, ✅ done, ❌ blocked.
+
+---
+
+## Receipt: native encoder in the 7zippy census bzip2 lane (2026-12-08)
+
+7zippy `scripts/census/run.sh` with `CENSUS_CODECS=bzip2 CENSUS_REPEAT=3
+CENSUS_THREADS=1` (median of 3; members ≤ 64 MB; ours `7zippy a -mbzip2`,
+level 6, vs `7zz a -t7z -m0=bzip2 -md=600k -mmt=1 -mx=5`, 7-Zip 25.01
+arm64). Box: **Neoverse-V1**, 4 vCPU, the census box, shared with another
+agent's builds during the run. Both runs use 7zippy b1845fb:
+
+* **before**: `bzippy2` main (the wrapper encoder, libbz2-rs-sys 0.2.4 as
+  locked by 7zippy);
+* **after**: this branch (native encoder), through a 7zippy worktree whose
+  `bzippy2` path points here.
+
+Raw rows: `study/census-bzip2-2026-12-08/{before,after}/census.jsonl`.
+
+| member | MB | before ms | before/7zz | after ms | 7zz ms | after/7zz | size after/7zz | 7zz reads ours |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| silesia/dickens | 10.2 | 727 | 0.71 | 589 | 1031 | 0.57 | 0.9998 | ok |
+| silesia/mozilla | 51.2 | 3526 | 0.79 | 2825 | 4466 | 0.63 | 0.9999 | ok |
+| silesia/mr | 10.0 | 514 | 0.74 | 376 | 680 | 0.55 | 1.0003 | ok |
+| silesia/nci ² | 33.6 | abort | FAIL | 1106 | 4614 | 0.24 | 0.9998 | ok |
+| silesia/ooffice | 6.2 | 440 | 0.78 | 351 | 563 | 0.62 | 0.9999 | ok |
+| silesia/osdb | 10.1 | 698 | 0.82 | 601 | 842 | 0.71 | 1.0000 | ok |
+| silesia/reymont | 6.6 | 450 | 0.65 | 376 | 691 | 0.54 | 0.9998 | ok |
+| silesia/samba | 21.6 | 1483 | 0.65 | 1043 | 2025 | 0.51 | 1.0002 | ok |
+| silesia/sao | 7.3 | 683 | 0.99 | 420 | 680 | 0.62 | 1.0002 | ok |
+| silesia/webster | 41.5 | 3058 | 0.72 | 2259 | 4174 | 0.54 | 1.0002 | ok |
+| silesia/x-ray | 8.5 | 603 | 0.91 | 372 | 662 | 0.56 | 0.9999 | ok |
+| silesia/xml | 5.3 | 489 | 0.72 | 216 | 677 | 0.32 | 0.9998 | ok |
+| squishy/access.log | 26.2 | 2166 | 0.80 | 1001 | 2722 | 0.37 | 1.0000 | ok |
+| squishy/aozora.txt | 12.0 | 1096 | 0.61 | 667 | 1226 | 0.54 | 1.0001 | ok |
+| squishy/armexe.elf | 1.2 | 89 | 0.66 | 88 | 114 | 0.77 | 0.9999 | ok |
+| squishy/data.csv | 26.5 | 2349 | 0.78 | 984 | 3004 | 0.33 | 1.0000 | ok |
+| squishy/data.json | 14.2 | 1312 | 0.96 | 528 | 1362 | 0.39 | 1.0004 | ok |
+| squishy/data.parquet | 20.9 | 1865 | 0.83 | 1468 | 2244 | 0.65 | 1.0000 | ok |
+| squishy/data.sqlite | 48.3 | 2786 | 0.71 | 2127 | 3860 | 0.55 | 1.0004 | ok |
+| squishy/dickens | 12.2 | 840 | 0.70 | 688 | 1204 | 0.57 | 0.9999 | ok |
+| squishy/ecoli.fastq | 26.2 | 1125 | 0.62 | 1022 | 1808 | 0.57 | 1.0001 | ok |
+| squishy/engine.wasm | 0.9 | 69 | 0.79 | 60 | 90 | 0.67 | 1.0001 | ok |
+| squishy/markup.xml | 8.0 | 606 | 0.72 | 431 | 842 | 0.51 | 1.0001 | ok |
+| squishy/minjs.min.js | 3.6 | 253 | 0.70 | 232 | 361 | 0.64 | 0.9983 | ok |
+| squishy/monorepo.tar | 50.9 | 3330 | 0.66 | 2429 | 5045 | 0.48 | 1.0000 | ok |
+| squishy/movie.mp4 | 12.9 | 1616 | 1.17 | 862 | 1379 | 0.63 | 1.0000 | ok |
+| squishy/photo.jpg | 6.5 | 753 | 1.12 | 627 | 886 | 0.71 | 1.0001 | ok |
+| squishy/symbols.dwarf ¹ | 1.1 | 66 | 0.66 | 132 | 100 | 1.33 | 0.9976 | ok |
+| squishy/tool.bin | 62.5 | 4267 | 0.69 | 3906 | 6090 | 0.64 | 1.0001 | ok |
+| squishy/winexe.exe | 4.1 | 286 | 0.69 | 259 | 417 | 0.62 | 1.0354 | ok |
+| **geomean** | | | **0.761** (29) | | | **0.554** (30); 0.570 on the before set | | |
+
+* ¹ The symbols.dwarf after-cell (132 ms) was a noise spike: the same cell's
+  *decode* wall also read 2.09×, and the decoder did not change. Re-timed
+  directly (median of 7): before 65 ms, after 65 ms, 7zz 100 ms (0.65×).
+* ² **The wrapper encoder aborts the process on silesia/nci**:
+  libbz2-rs-sys 0.2.4 hits `internal error number 1002`
+  (`assert_h!(((bbSize - 1) >> shifts) <= 65535, 1002)` in its mainSort port)
+  and panics across `extern "C"` (non-unwinding abort). The before run
+  therefore has no nci row. The native encoder encodes nci at 0.24× 7zz.
+  bzippy2's own lockfile already has 0.2.7, but 7zippy's pinned 0.2.4.
+* Sizes against 7zz are 0.998-1.0004, except winexe.exe at 1.035, the same
+  as before (7-Zip's encoder, not libbzip2, differs there). Against libbzip2
+  the native output is byte-identical (`study/ffi-anchor-encode.md`).
+* Every cross check `ok`: 7zz extracts every native-encoded archive
+  byte-exactly. The after run has no FAIL rows.
+
+### Where the encode lane moved
+
+Census v20 put bzip2 encode at 0.80× 7zz; this run's before measured 0.761×.
+After: **0.554×** (0.570 on the 29 members the before run completed). The
+largest moves are on repetitive and structured data, where SA-IS replaces
+mainSort's worst case: nci (abort → 0.24), xml 0.72 → 0.32, data.csv
+0.78 → 0.33, access.log 0.80 → 0.37, data.json 0.96 → 0.39. High-entropy
+data moved through radix+doubling and the word MTF: movie.mp4 1.17 → 0.63,
+photo.jpg 1.12 → 0.71, sao 0.99 → 0.62. The small binaries (armexe.elf,
+engine.wasm, symbols.dwarf) are flat. Their BWT is the open residual in
+`study/ffi-anchor-encode.md`.
+
+### Method (encoder)
+
+FFI anchor first, then stage by stage against it. Any section slower than
+its libbzip2 counterpart was aligned before the next stage. The floor table,
+per-section ratios, stage log and BWT design are in
+[`study/ffi-anchor-encode.md`](study/ffi-anchor-encode.md). Fixed text
+buffers (1/4/16 MiB × 5 seeds, level 6): native 0.69-0.74× libbzip2 C
+wall, every section 0.31-0.78× of C.
 
 ---
 

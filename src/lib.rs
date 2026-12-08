@@ -1,14 +1,22 @@
 //! bzippy2 — Pure-Rust BZip2 compression, part of the 7zippy umbrella.
 //!
-//! Decode is native (see [`decode`] and `src/decode.rs`); encode is still the
-//! Phase 1 wrapper around the `bzip2` crate (libbzip2-rs pure-Rust backend).
+//! Encode and decode are native (`src/encode.rs`, `src/sais.rs`,
+//! `src/decode.rs`). The `bzip2` crate (libbz2-rs-sys) stays as the
+//! reference for the equivalence tests and as the `encode_wrapper` bench
+//! baseline. The `ffi-anchor` feature builds canonical libbzip2 from
+//! `vendor/bzip2` as a measurement oracle (see `study/ffi-anchor-encode.md`).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod decode;
+mod encode;
 pub mod error;
+#[cfg(feature = "ffi-anchor")]
+#[doc(hidden)]
+pub mod ffi_anchor;
 mod hugebuf;
 mod randtable;
+mod sais;
 
 #[cfg(test)]
 mod tests;
@@ -20,13 +28,34 @@ use bzip2::Compression;
 
 pub use error::{Bzippy2Error, Bzippy2Result};
 
-/// Compress `input` bytes using BZip2.
+/// Compress `input` bytes using BZip2: one stream of `level` * 100k blocks.
 ///
-/// `level` should be in `1..=9`; values outside this range are clamped.
+/// `level` should be in `1..=9`; values outside this range are clamped. The
+/// output is a standard bzip2 stream (libbzip2's table scheme, so its size
+/// matches libbzip2 at the same level).
 ///
 /// # Errors
-/// Returns [`Bzippy2Error::Backend`] if the bzip2 stream cannot be written.
+/// Currently infallible; the `Result` keeps the Phase 1 signature.
 pub fn encode(input: &[u8], level: u32) -> Bzippy2Result<Vec<u8>> {
+    Ok(encode::encode(input, level, None))
+}
+
+/// [`encode`], also reporting wall time per encode stage. Instrumentation
+/// for benchmarks; not a stable API.
+#[doc(hidden)]
+pub fn encode_with_phase_times(input: &[u8], level: u32) -> (Vec<u8>, EncPhaseTimes) {
+    let mut t = EncPhaseTimes::default();
+    let out = encode::encode(input, level, Some(&mut t));
+    (out, t)
+}
+
+#[doc(hidden)]
+pub use encode::EncPhaseTimes;
+
+/// The Phase 1 wrapper encoder (`bzip2` crate backend). Kept as a bench
+/// baseline; not a stable API.
+#[doc(hidden)]
+pub fn encode_wrapper(input: &[u8], level: u32) -> Bzippy2Result<Vec<u8>> {
     let level = level.clamp(1, 9);
     let compression = Compression::new(level);
     let cursor = std::io::BufReader::new(input);

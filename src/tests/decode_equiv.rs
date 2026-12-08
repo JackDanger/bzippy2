@@ -1,13 +1,15 @@
 //! Decode equivalence: the native decoder must match the Phase 1 backend
 //! (libbz2-rs-sys through the `bzip2` crate) byte for byte on valid input,
-//! and agree on accept/reject (and error text) on damaged input.
+//! and agree on accept/reject (and error text) on damaged input. Streams come
+//! from the libbzip2 encoder (`encode_wrapper`) so the decoder is held to
+//! reference streams; `encode_gates.rs` covers the native encoder.
 
 use std::io::Read;
 
 use crate::tests::fixtures;
 
 /// The pre-native decode path, kept as the reference.
-fn backend_decode(input: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn backend_decode(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     bzip2::read::BzDecoder::new(input)
         .read_to_end(&mut out)
@@ -28,7 +30,7 @@ fn fnv1a64(data: &[u8]) -> u64 {
     })
 }
 
-fn text(n: usize) -> Vec<u8> {
+pub(crate) fn text(n: usize) -> Vec<u8> {
     let words: &[&[u8]] = &[
         b"block", b"sort", b"huffman", b"the", b"of", b"move", b"to", b"front", b"run", b"\n",
     ];
@@ -45,7 +47,7 @@ fn text(n: usize) -> Vec<u8> {
     out
 }
 
-fn corpus() -> Vec<(&'static str, Vec<u8>)> {
+pub(crate) fn corpus() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("empty", Vec::new()),
         ("one", vec![b'x']),
@@ -77,7 +79,7 @@ fn pinned_fixture_decodes_identically() {
 fn matches_backend_across_levels_and_shapes() {
     for (name, data) in corpus() {
         for level in [1, 6, 9] {
-            let enc = crate::encode(&data, level).unwrap();
+            let enc = crate::encode_wrapper(&data, level).unwrap();
             let native = native_decode(&enc).unwrap_or_else(|e| panic!("{name} l{level}: {e}"));
             assert!(native == data, "{name} level {level}: output differs");
             assert_eq!(native, backend_decode(&enc).unwrap(), "{name} l{level}");
@@ -88,8 +90,8 @@ fn matches_backend_across_levels_and_shapes() {
 #[test]
 fn trailing_bytes_after_stream_are_ignored() {
     let data = text(50_000);
-    let mut enc = crate::encode(&data, 9).unwrap();
-    let second = crate::encode(b"second stream", 9).unwrap();
+    let mut enc = crate::encode_wrapper(&data, 9).unwrap();
+    let second = crate::encode_wrapper(b"second stream", 9).unwrap();
     enc.extend_from_slice(&second);
     assert_eq!(native_decode(&enc), backend_decode(&enc));
     assert_eq!(native_decode(&enc).unwrap(), data);
@@ -98,7 +100,7 @@ fn trailing_bytes_after_stream_are_ignored() {
 #[test]
 fn damaged_streams_agree_with_backend() {
     let data = text(150_000);
-    let enc = crate::encode(&data, 1).unwrap();
+    let enc = crate::encode_wrapper(&data, 1).unwrap();
     // Every truncation point near the header, then a stride through the body.
     let cuts = (0..64).chain((64..enc.len()).step_by(97));
     for cut in cuts {
@@ -164,7 +166,7 @@ fn put_bits32(data: &mut [u8], off: usize, v: u32) {
 #[test]
 fn randomised_block_matches_backend() {
     let data = fixtures::random_seeded(40_000);
-    let mut enc = crate::encode(&data, 9).unwrap();
+    let mut enc = crate::encode_wrapper(&data, 9).unwrap();
     // Header (4) + block magic (6) + block CRC (4): the randomised bit is the
     // MSB of byte 14.
     enc[14] |= 0x80;
