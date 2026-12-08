@@ -1,7 +1,10 @@
 //! FFI anchor: the canonical libbzip2 C implementation (`vendor/bzip2`, built
-//! unmodified by `build.rs` under the `ffi-anchor` feature). A measurement
-//! oracle and a third, independent decoder for the encoder's identity gates.
-//! Not part of the shipped crate.
+//! unmodified by `build.rs` under the `ffi-anchor` feature), plus the three
+//! audited competitors built from `external/{bzip3,7zip,libarchive}`:
+//! `bz3` (whole-buffer `bz3_compress`/`bz3_decompress`), 7-Zip's BZip2 coder
+//! C++ classes (via `ffi/z7_anchor.cpp`) and libarchive's bzip2 read/write
+//! filters (via `ffi/la_anchor.c`). All are measurement oracles for the
+//! confidence audit; none are part of the shipped crate.
 
 use std::os::raw::{c_char, c_int, c_uint, c_ulonglong};
 
@@ -21,6 +24,49 @@ extern "C" {
         src_len: c_uint,
     ) -> c_int;
     fn anchor_fallback_blocks() -> c_int;
+
+    // ffi/z7_anchor.cpp: 7-Zip's BZip2 coder classes
+    fn z7_bzip2_encode(
+        src: *const u8,
+        src_len: usize,
+        dst: *mut u8,
+        dst_cap: usize,
+        dst_len: *mut usize,
+        block_size_mult: u32,
+    ) -> c_int;
+    fn z7_bzip2_decode(
+        src: *const u8,
+        src_len: usize,
+        dst: *mut u8,
+        dst_cap: usize,
+        dst_len: *mut usize,
+    ) -> c_int;
+
+    // external/bzip3/src/libbz3.c
+    fn bz3_bound(input_size: usize) -> usize;
+    fn bz3_compress(
+        block_size: u32,
+        input: *const u8,
+        out: *mut u8,
+        input_size: usize,
+        out_size: *mut usize,
+    ) -> c_int;
+    fn bz3_decompress(
+        input: *const u8,
+        out: *mut u8,
+        input_size: usize,
+        out_size: *mut usize,
+    ) -> c_int;
+
+    // ffi/la_anchor.c: libarchive bzip2 filters
+    fn la_bzip2_read(src: *const u8, src_len: usize, dst: *mut u8, dst_cap: usize) -> isize;
+    fn la_bzip2_write(
+        src: *const u8,
+        src_len: usize,
+        level: c_int,
+        dst: *mut u8,
+        dst_cap: usize,
+    ) -> isize;
 }
 
 /// Wall time per encode section, in nanoseconds. Same split as
@@ -111,4 +157,137 @@ pub fn decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>, i32> {
     }
     out.truncate(len as usize);
     Ok(out)
+}
+
+/// Competitor oracles (`external/` submodules, bench-only). The block/tuning
+/// parameters are the matched settings for the grid: bzip2 `-6` / 7-Zip
+/// `-md=600k` / bzip3 `586 KiB` blocks are all 600k-class block sizes.
+pub mod competitors {
+    use std::os::raw::c_int;
+
+    use super::{bz3_bound, bz3_compress, bz3_decompress as bz3_decompress_c};
+    use super::{la_bzip2_read, la_bzip2_write, z7_bzip2_decode, z7_bzip2_encode};
+
+    /// bzip2's `.bz2` overhead bound (1% + 600 bytes).
+    fn cap(src_len: usize) -> usize {
+        src_len + src_len / 100 + 600
+    }
+
+    /// 7-Zip's BZip2 CEncoder at a `.bz2` level (1..=9); `kDictionarySize`
+    /// in bytes like 7-Zip's own `-md` prop. Returns Err on tool failure.
+    pub fn z7_compress(input: &[u8], level: u32) -> Result<Vec<u8>, i32> {
+        let mut out = vec![0u8; cap(input.len())];
+        let mut len = 0usize;
+        // SAFETY: buffers sized exactly as the C side reads/writes them.
+        let r = unsafe {
+            z7_bzip2_encode(
+                input.as_ptr(),
+                input.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut len,
+                level.clamp(1, 9),
+            )
+        };
+        if r != 0 {
+            return Err(r);
+        }
+        out.truncate(len);
+        Ok(out)
+    }
+
+    /// 7-Zip's BZip2 CDecoder on a complete `.bz2` stream (with BZh magic).
+    pub fn z7_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>, i32> {
+        let mut out = vec![0u8; expected_len];
+        let mut len = 0usize;
+        // SAFETY: as above.
+        let r = unsafe {
+            z7_bzip2_decode(
+                input.as_ptr(),
+                input.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut len,
+            )
+        };
+        if r != 0 {
+            return Err(r);
+        }
+        out.truncate(len);
+        Ok(out)
+    }
+
+    /// bzip3's `bz3_compress` at a 586 KiB block size (`1024 * 586` bytes,
+    /// what `bzip3 -b 586` passes): the 600k-class block of the matched
+    /// settings. Its `.bz3` framing differs from `.bz2`; separate grid lane.
+    pub fn bz3(input: &[u8]) -> Result<Vec<u8>, i32> {
+        let bound = unsafe { bz3_bound(input.len()) };
+        let mut out = vec![0u8; bound];
+        let mut len = out.len();
+        // SAFETY: buffers sized per `bz3_bound` as documented.
+        let r = unsafe {
+            bz3_compress(
+                586 * 1024,
+                input.as_ptr(),
+                out.as_mut_ptr(),
+                input.len(),
+                &mut len,
+            )
+        };
+        if r != 0 {
+            return Err(r);
+        }
+        out.truncate(len);
+        Ok(out)
+    }
+
+    /// bzip3's `bz3_decompress` on a `.bz3` stream.
+    pub fn bz3_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>, i32> {
+        let mut out = vec![0u8; expected_len];
+        let mut len = out.len();
+        // SAFETY: `out` holds at least the original size.
+        let r =
+            unsafe { bz3_decompress_c(input.as_ptr(), out.as_mut_ptr(), input.len(), &mut len) };
+        if r != 0 {
+            return Err(r);
+        }
+        out.truncate(len);
+        Ok(out)
+    }
+
+    /// libarchive's bzip2 read path (`archive_read_open_memory` +
+    /// `archive_read_data`) over a complete `.bz2` stream.
+    pub fn libarchive_decompress(input: &[u8], expected_len: usize) -> Result<Vec<u8>, isize> {
+        let mut out = vec![0u8; expected_len.max(1)];
+        // SAFETY: the C shim reads `src_len` and writes at most `dst_cap`.
+        let r = unsafe { la_bzip2_read(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) };
+        if r < 0 {
+            return Err(r);
+        }
+        out.truncate(r as usize);
+        Ok(out)
+    }
+
+    /// libarchive's bzip2 write filter (`compression-level` 1..9) into a
+    /// memory sink. The filter wraps BZ2_bzCompress, so the row also measures
+    /// libarchive's own chunking on top of the same cryptographic gist as the
+    /// `(bzip2 C)` row.
+    pub fn libarchive_compress(input: &[u8], level: u32) -> Result<Vec<u8>, isize> {
+        let mut out = vec![0u8; cap(input.len()) + 64];
+        // SAFETY: the C shim writes at most `dst_cap` and returns -4 on full.
+        let r = unsafe {
+            la_bzip2_write(
+                input.as_ptr(),
+                input.len(),
+                level.clamp(1, 9) as c_int,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        if r < 0 {
+            return Err(r);
+        }
+        out.truncate(r as usize);
+        Ok(out)
+    }
 }

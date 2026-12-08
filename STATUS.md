@@ -6,6 +6,7 @@
 |---|---|
 | encoder | ✅ native (`src/encode.rs`, `src/sais.rs`), gated through 4 decoders |
 | FFI anchor (libbzip2 C oracle) | ✅ `--features ffi-anchor`, `vendor/bzip2` submodule, `study/ffi-anchor-encode.md` |
+| competitor anchors (audit) | ✅ `external/{bzip3,7zip,libarchive}` submodules, cc/cmake-built behind `ffi-anchor`, grid in `study/confidence-audit-bzippy2.md` |
 | decoder | ✅ native (`src/decode.rs`), equivalence-tested against the backend |
 | round-trip test | ✅ |
 | decode-equivalence tests | ✅ (`src/tests/decode_equiv.rs`) |
@@ -108,6 +109,33 @@ per-section ratios, stage log and BWT design are in
 [`study/ffi-anchor-encode.md`](study/ffi-anchor-encode.md). Fixed text
 buffers (1/4/16 MiB × 5 seeds, level 6): native 0.69-0.74× libbzip2 C
 wall, every section 0.31-0.78× of C.
+
+---
+
+## Receipt: competitor confidence grid, both directions (2026-12-08)
+
+The standing-rule inventory, vendor step and matched-settings grid against
+bzip2 1.0.8 C, bzip3 1.5.5, 7-Zip 26.06 and libarchive 3.8.11 are in
+[`study/confidence-audit-bzippy2.md`](study/confidence-audit-bzippy2.md).
+Setup: three new depth-1 submodules under `external/`, all compiled only
+under `--features ffi-anchor` by `build.rs` (cc for bzip3/7-Zip + clamp;
+cmake static lib for libarchive), with C ABIs in `ffi/{la_anchor.c,
+z7_anchor.cpp}`. The production crate remains pure Rust; `cargo package`
+excludes `external/`.
+
+Headline: **encode is ours-under every row**, 0.64x bzip2 C, 0.30x 7-Zip,
+0.63x libarchive, 0.37x bzip3 (geomeans over the 17 fixed-buffer rows),
+with one WE-ARE-SLOWER row against bzip3 on the synthetic periodic shape
+(3.3x) — mechanism named (its LZP prefilter), levers documented as NO-GO
+because the only fix changes stream bytes and byte-identity to `bzip2 -6`
+is the standing gate. **Decode is ours-under every row against bzip2 C
+(0.81x)^, libarchive (0.86x) and bzip3 on text/rnd slopes; 7-Zip's decoder
+ties us end-to-end** (1.02x on the process-wall lane, 0.83-0.88x
+ours-under in the census receipt; the in-process rows at 1.08-1.11 carry
+its internal buffer-reuse advantage), and bzip3's periodic-shape decode
+row is slower for us (3.1x) with the same LZP mechanism and NO-GO
+receipt. ^ the ours/C decode geomean rides the corner of the
+contention-affected 16 MiB rows; the CLI cross-check gives 0.81.
 
 ---
 
