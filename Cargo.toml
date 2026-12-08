@@ -7,12 +7,22 @@ license = "Zlib"
 repository = "https://github.com/JackDanger/bzippy2"
 authors = ["Jack Danger Canty"]
 build = "build.rs"
+# The FFI anchor (vendored libbzip2) is a dev-only measurement oracle.
+exclude = ["vendor/", "ffi/", "study/"]
 
 [dependencies]
 thiserror = "1"
-# Phase 1 wrapper backend: bzip2 crate v0.6+ uses libbzip2-rs (pure-Rust) by default.
-# Phase 2 will replace this with bzippy2's own native BWT+Huffman implementation.
+# Reference backend (libbz2-rs-sys): decode-equivalence tests and the
+# `encode_wrapper` bench baseline. Encode and decode themselves are native.
 bzip2 = "0.6"
+
+[features]
+# Build vendored libbzip2 (vendor/bzip2 submodule) as a measurement oracle and
+# third decoder for byte-identity gates. Requires `git submodule update --init`.
+ffi-anchor = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
@@ -24,3 +34,7 @@ harness = false
 [[bench]]
 name = "encode"
 harness = false
+
+[[example]]
+name = "bzencode"
+required-features = ["ffi-anchor"]
