@@ -50,3 +50,24 @@ jobs:
 
       - name: Run tests
         run: cargo test --release
+
+  # The `main` branch ruleset requires ONE status check named `build`. The job
+  # above reports as "Build & Test (…runner…)" per matrix leg — never literally
+  # `build` — so the required check is never reported and PRs stay BLOCKED even
+  # when fully green. This fans the real job into a single stable `build`
+  # check: branch protection depends only on this one name, immune to job
+  # renames. It passes only if every upstream leg succeeded.
+  gate:
+    name: build
+    runs-on: ubuntu-latest
+    needs: [build]
+    if: always()
+    steps:
+      - name: Require all CI jobs to have succeeded
+        run: |
+          echo "build=${{ needs.build.result }}"
+          if [ "${{ needs.build.result }}" != "success" ]; then
+            echo "::error::One or more required CI jobs did not succeed."
+            exit 1
+          fi
+          echo "All required CI jobs passed."

@@ -8,7 +8,7 @@ repository = "https://github.com/JackDanger/bzippy2"
 authors = ["Jack Danger Canty"]
 build = "build.rs"
 # The FFI anchor (vendored libbzip2) is a dev-only measurement oracle.
-exclude = ["vendor/", "ffi/", "study/"]
+exclude = ["vendor/", "external/", "ffi/", "study/"]
 
 [dependencies]
 thiserror = "1"
@@ -17,8 +17,12 @@ thiserror = "1"
 bzip2 = "0.6"
 
 [features]
-# Build vendored libbzip2 (vendor/bzip2 submodule) as a measurement oracle and
-# third decoder for byte-identity gates. Requires `git submodule update --init`.
+# Bench-measurement oracles under the standing confidence-audit rule: vendored
+# libbzip2 (vendor/bzip2, the CD reference), bzip3 (external/bzip3), the 7-Zip
+# BZip2 coder classes (external/7zip) and libarchive's bzip2 filters
+# (external/libarchive); all C/C++ is compiled by `build.rs` and reaches the
+# benches/test gates only. The shipped crate stays pure Rust.
+# Requires `git submodule update --init`.
 ffi-anchor = ["dep:cc"]
 
 [build-dependencies]
@@ -37,4 +41,12 @@ harness = false
 
 [[example]]
 name = "bzencode"
+required-features = ["ffi-anchor"]
+
+# The FFI anchors reference compiler machinery in submodules, so there is no
+# example registration needed for the competitors grid: `examples/competitors.rs`
+# is behind `--features ffi-anchor`.
+
+[[example]]
+name = "competitors"
 required-features = ["ffi-anchor"]
