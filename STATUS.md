@@ -11,7 +11,7 @@
 | round-trip test | ✅ |
 | decode-equivalence tests | ✅ (`src/tests/decode_equiv.rs`) |
 | oracle (7zz round-trip) | ✅ (via 7zippy layer5) |
-| streaming | ⬜ |
+| streaming | ✅ additive `decode_streaming(input, &mut writer)`: per-block flush, byte-identical twin of `decode` (`src/tests/stream_equiv.rs`), consumed by 7zippy's sink extract |
 | decode bench | ✅ (`benches/decode.rs`, `examples/bzdecode.rs`, `scripts/codec_walls.py`) |
 | encode bench | ✅ (`benches/encode.rs`, `examples/bzencode.rs` per-section vs C) |
 | fuzz | ⬜ |

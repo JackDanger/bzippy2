@@ -89,3 +89,30 @@ pub fn decode_with_phase_times(input: &[u8]) -> (Bzippy2Result<Vec<u8>>, decode:
 
 #[doc(hidden)]
 pub use decode::PhaseTimes;
+
+/// Decompress BZip2-compressed `input`, writing the output to `out`
+/// incrementally: one `write_all` per decoded BZip2 block, so the engine
+/// never holds the whole output — its memory stays at block-window scale
+/// (the block-sized decode windows plus one block's expansion), where the
+/// whole-Vec [`decode`] holds every decoded byte.
+///
+/// The bytes written are exactly [`decode`]'s output, in order, and the
+/// accept/reject behaviour matches [`decode`] on every input (including
+/// malformed ones); bytes after the first stream's end-of-stream marker are
+/// ignored, like [`decode`]. A write failure aborts the decode with the
+/// underlying [`Bzippy2Error::Io`]; a corrupt or truncated stream fails the
+/// way [`decode`] reports it.
+///
+/// # Errors
+/// Returns [`Bzippy2Error::Backend`] if the stream is corrupt or truncated,
+/// and [`Bzippy2Error::Io`] if `out` fails.
+///
+/// ```
+/// let packed = bzippy2::encode(b"hello bzip2", 6).unwrap();
+/// let mut out = Vec::new();
+/// bzippy2::decode_streaming(&packed, &mut out).unwrap();
+/// assert_eq!(out, b"hello bzip2");
+/// ```
+pub fn decode_streaming<W: std::io::Write>(input: &[u8], out: &mut W) -> Bzippy2Result<()> {
+    decode::decode_into(input, out, None)
+}

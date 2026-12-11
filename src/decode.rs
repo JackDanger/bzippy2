@@ -25,6 +25,7 @@
 //!    skip scan for 4-byte runs and bulk copies between them); the block CRC
 //!    runs slicing-by-8 over the finished output.
 
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use crate::error::{Bzippy2Error, Bzippy2Result};
@@ -595,28 +596,131 @@ fn unrle1(w: &[u8], out: &mut Vec<u8>) -> Bzippy2Result<()> {
 pub(crate) fn decode(input: &[u8], times: Option<&mut PhaseTimes>) -> Bzippy2Result<Vec<u8>> {
     let mut bits = Bits::new(input);
     let mut local = times.as_ref().map(|_| PhaseTimes::default());
-    let res = decode_stream(&mut bits, &mut local, true);
+    // A guess (BZip2 is usually 3-5x); capped so huge inputs grow on demand.
+    let capacity = input.len().saturating_mul(4).min(1 << 28);
+    let res = decode_stream(
+        &mut bits,
+        &mut local,
+        true,
+        Dest::Whole(Vec::with_capacity(capacity)),
+    );
     if let (Some(t), Some(l)) = (times, local) {
         *t = l;
     }
     match res {
         // Anything found past the end of input is really "ran out of input".
         Err(_) if bits.overrun() => Err(Bzippy2Error::Backend(MSG_EOF.into())),
-        r => r,
+        r => r.map(|dest| match dest {
+            Dest::Whole(out) => out,
+            Dest::Stream { .. } => unreachable!("decode only streams into Dest::Whole"),
+        }),
+    }
+}
+
+/// [`decode`] streaming: every decoded block is handed to `w` as one write,
+/// and nothing past that write is held — the engine keeps its fixed decode
+/// windows (block-sized `ll`, the inverse-BWT link table, one per-block
+/// scratch) but never the whole output. The bytes written are exactly
+/// [`decode`]'s output, in order, including the accept/reject behaviour and
+/// error messages of the whole-Vec route.
+pub(crate) fn decode_into(
+    input: &[u8],
+    w: &mut dyn Write,
+    times: Option<&mut PhaseTimes>,
+) -> Bzippy2Result<()> {
+    let mut bits = Bits::new(input);
+    let mut local = times.as_ref().map(|_| PhaseTimes::default());
+    let res = decode_stream(
+        &mut bits,
+        &mut local,
+        true,
+        Dest::Stream {
+            w,
+            block: Vec::new(),
+        },
+    );
+    if let (Some(t), Some(l)) = (times, local) {
+        *t = l;
+    }
+    match res {
+        // Anything found past the end of input is really "ran out of input".
+        Err(_) if bits.overrun() => Err(Bzippy2Error::Backend(MSG_EOF.into())),
+        r => r.map(|_| ()),
     }
 }
 
 /// Test hook: decode without verifying block or stream CRCs.
 #[cfg(test)]
 pub(crate) fn decode_unchecked_crc(input: &[u8]) -> Bzippy2Result<Vec<u8>> {
-    decode_stream(&mut Bits::new(input), &mut None, false)
+    decode_stream(
+        &mut Bits::new(input),
+        &mut None,
+        false,
+        Dest::Whole(Vec::new()),
+    )
+    .map(|dest| match dest {
+        Dest::Whole(out) => out,
+        Dest::Stream { .. } => unreachable!("decode_unchecked_crc streams into Dest::Whole"),
+    })
 }
 
-fn decode_stream(
+/// Where a stream's decoded bytes go.
+///
+/// `decode` and `decode_into` share one decode loop; only where each
+/// already-decoded block's RLE1-expanded bytes land differs. The whole-Vec
+/// route appends into one buffer handed back at the end; the streaming
+/// route gathers each block in a reused per-block scratch and writes it to
+/// the caller's `Write` whole, so the engine holds at most one block's
+/// expansion, never the whole output.
+enum Dest<'d> {
+    /// Whole-output route (the public `decode`).
+    Whole(Vec<u8>),
+    /// Streaming route: caller's writer plus the per-block scratch (cleared
+    /// per block; capacity is kept once the biggest block has been seen).
+    Stream {
+        w: &'d mut dyn Write,
+        block: Vec<u8>,
+    },
+}
+
+impl Dest<'_> {
+    /// The buffer the current block's expanded bytes are gathered in
+    /// (cleared first on the streaming route).
+    fn block_buf(&mut self) -> &mut Vec<u8> {
+        match self {
+            Dest::Whole(out) => out,
+            Dest::Stream { block, .. } => {
+                block.clear();
+                block
+            }
+        }
+    }
+
+    /// Offset of the current block's first byte inside [`Dest::block_buf`].
+    fn block_start(&self) -> usize {
+        match self {
+            Dest::Whole(out) => out.len(),
+            Dest::Stream { .. } => 0,
+        }
+    }
+
+    /// Send the current block's expanded bytes to their destination. The
+    /// whole route keeps them in place; the streaming route writes the
+    /// bytes gathered since `start` to the caller's `Write`.
+    fn block_flush(&mut self, start: usize) -> io::Result<()> {
+        match self {
+            Dest::Whole(_) => Ok(()),
+            Dest::Stream { w, block } => w.write_all(&block[start..]),
+        }
+    }
+}
+
+fn decode_stream<'d>(
     bits: &mut Bits,
     times: &mut Option<PhaseTimes>,
     check_crc: bool,
-) -> Bzippy2Result<Vec<u8>> {
+    mut dest: Dest<'d>,
+) -> Bzippy2Result<Dest<'d>> {
     let magic_err = || Bzippy2Error::Backend(MSG_MAGIC.into());
     for want in *b"BZh" {
         if bits.get(8) != u32::from(want) {
@@ -629,8 +733,6 @@ fn decode_stream(
     }
     let block_max = (level - u32::from(b'0')) as usize * 100_000;
     let mut dec = Decoder::new(block_max);
-    // A guess (BZip2 is usually 3-5x); capped so huge inputs grow on demand.
-    let mut out = Vec::with_capacity(bits.data.len().saturating_mul(4).min(1 << 28));
     let mut combined = 0u32;
 
     loop {
@@ -645,7 +747,7 @@ fn decode_stream(
                 if check_crc && stored_crc != combined {
                     return Err(data_err());
                 }
-                return Ok(out);
+                return Ok(dest);
             }
             0x3141_5926_5359 => {}
             _ => return Err(data_err()),
@@ -665,13 +767,24 @@ fn decode_stream(
         if randomised {
             derandomise(w);
         }
-        let block_start = out.len();
-        unrle1(w, &mut out)?;
-        let crc = !crc_update(u32::MAX, &out[block_start..]);
-        if check_crc && crc != stored_crc {
-            return Err(data_err());
+        let block_start = dest.block_start();
+        {
+            // This block's expanded bytes: the whole-Vec route appends into
+            // its buffer (block_start = its old end); the streaming route
+            // reuses a per-block scratch (block_start stays 0). Identical
+            // RLE1 expansion and CRC on both routes, then the streaming
+            // route flushes the block's bytes to the caller's write.
+            let dest_buf = dest.block_buf();
+            unrle1(w, dest_buf)?;
+            let crc = !crc_update(u32::MAX, &dest_buf[block_start..]);
+            if check_crc && crc != stored_crc {
+                return Err(data_err());
+            }
+            combined = combined.rotate_left(1) ^ crc;
         }
-        combined = combined.rotate_left(1) ^ crc;
+        // The streaming route's write lands in the rle1_crc phase window
+        // (output-side cost of the same block; the whole route is a no-op).
+        dest.block_flush(block_start)?;
         if let (Some(t), Some(t2)) = (times.as_mut(), t2) {
             t.rle1_crc += t2.elapsed();
         }
