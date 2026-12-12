@@ -147,3 +147,26 @@ Receipt notes:
   production route calls a whole-Vec bzippy2 decode" row). Every other
   engine's knob-off row (LZMA chains, AES, Deflate…) remains receipted as
   the memory axis's named remainder.
+
+## Standing-disproof pass (2026-12-12, day-2 overseer steer)
+
+Standing rule: try to kill the landed claim on the pulled mains, then
+record each row (claim → attack command → survived/refuted). The attack ran
+against the CURRENT state: 7zippy main at `629c536` (this slice merged there
+as 7z#108, four successor pulls since), bzippy2 main unchanged at
+`64d4178`, engine branch tip `4076984` unchanged (PR #5 still open), fleet
+lock held through every measurement.
+
+| # | claim | attack command (what it ran) | verdict |
+|---|---|---|---|
+| D1 | `decode_streaming` is byte-identical with `decode` on every valid input and matches the error text on every damaged input | `cargo test --release` + `cargo test --doc` at the branch tip: 30 tests + doc-test green, incl. `damaged_streams_agree_with_backend`, the garbage-header and truncation twins (`streaming_garbage_and_bad_headers_match_decode`, `streaming_matches_decode_on_damaged_streams`) | **survived** |
+| D2 | the streamed route lands byte-identical through the umbrella's target routes on every fixture | fresh worktree at 7zippy origin/main; `cargo build --release && cargo test --workspace --release` → **287 passed / 0 failed / 2 ignored** (was 283 at merge; the 4 growth rows are the successors' own tests, none regressed); `layer9_stream_targets::bzip2_stream_targets_match_collect_route_on_multiblock` green | **survived** |
+| D3 | the standing bzip2 decode lane holds on current main | `CENSUS_THREADS=1 CENSUS_CODECS=bzip2 CENSUS_REPEAT=3 CENSUS_MAX_MB=64` on the current-HEAD binary, two windows: geomean strict-t1 **0.884** (contentious window, one load-spiked member row) and **0.881** at a quiet gate (range 0.759-0.980; 240 rows, 0 non-ok; every cross row ok) vs the standing band 0.86-0.88 | **survived** |
+| D4 | the engine branch merges cleanly into current bzippy2 main | `git fetch && git merge-tree --write-tree origin/main origin/engine-streaming` → tree `b5e97b4`, no conflict entries | **survived** |
+| D5 | the knob-off route streams on current main with the branch counter | current-HEAD binary, `7ZIPPY_MEM_PROBE=1 samp.py 0,1 -- 7zippy t|x b256.7z` → `[mem] knob-off branch stream-folder` on both rows; peak anon **3.2 MB**, VmHWM 56.3-56.4 MB (t and x) — the receipt's AFTER row reproduces on the pulled main | **survived** |
+| D6 | the LANE bzip2-streaming wording matches what actually landed | `git show origin/main:docs/board/sprint-2026-11-30/LANE_AGREEMENT.md` — the Memory-axis row reads ✅ **bzip2 engine streaming LANDED** (7z#108): "the knob-off whole-Vec row is closed for bzip2 (per-block streaming decode, byte-identical)". Substance matches the staged wording's specifics; the landed form drops the telemetry numbers and the receipt pointer (both live here and in the 7zippy PR text) | **survived** (note: condensed form, citation pointer absent; semantics intact) |
+| D7 | no successor commit changed the claim's paths | `git log c48b0b1..origin/main -- src/read.rs src/pipeline/bzip2.rs src/tests/layer9_stream_targets.rs Cargo.toml Cargo.lock LANE_AGREEMENT.md STATUS.md` → 8 commits; the bzip2 route region is untouched — `2d43bce` adds the LZMA2-chain + AES-pair routes *after* my eligibility block (my template followed); `9f801c1` changes fd-pool truncate semantics to first-open `set_len(0)` with truncate-false re-opens, which happens before any fragment write so streamed fragments stay disjoint; bzippy2 main itself has 0 new commits' decode surface since `64d4178` | **survived** |
+| D8 | the streamed `x` output is bit-identical with 7zz on fresh data | `7zz x` and the current-HEAD `7zippy x` side by side, `diff -r` on both word-salad members (b64 + b256) → `DIFF -r IDENTICAL` on both; `t` returns "Everything is Ok" | **survived** |
+
+Attack summary: **8 rows, 8 survived, 0 refuted.** No follow-up PR required
+(no refuted row); D6's condensed-wording note stays informational.
