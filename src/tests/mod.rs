@@ -4,3 +4,4 @@ mod decode_equiv;
 mod encode_gates;
 pub mod fixtures;
 pub mod round_trip;
+mod stream_equiv;
