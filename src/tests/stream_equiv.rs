@@ -44,6 +44,15 @@ impl std::io::Write for Collecting {
     }
 }
 
+/// The pipelined route forced on regardless of size (the tests' only
+/// handle on the parallel loop's error ordering after the size gate).
+fn stream_decode_pipeline(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut sink = Vec::new();
+    crate::decode::decode_stream_parallel_for_tests(input, &mut sink)
+        .map(|_| sink)
+        .map_err(|e| e.to_string())
+}
+
 fn stream_decode(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut sink = Vec::new();
     crate::decode_streaming(input, &mut sink)
@@ -73,23 +82,32 @@ fn streaming_matches_decode_across_corpus() {
 fn streaming_matches_decode_on_damaged_streams() {
     let data = text(150_000);
     let enc = crate::encode_wrapper(&data, 1).unwrap();
-    let cuts = (0..64).chain((64..enc.len()).step_by(97));
-    for cut in cuts {
-        let s = &enc[..cut];
-        assert_eq!(
-            stream_decode(s),
-            crate::decode(s).map_err(|e| e.to_string()),
-            "truncated at {cut}"
-        );
-    }
-    for (k, pos) in (0..enc.len()).step_by(41).enumerate() {
-        let mut s = enc.clone();
-        s[pos] ^= 1 << (k % 8);
-        assert_eq!(
-            stream_decode(&s),
-            crate::decode(&s).map_err(|e| e.to_string()),
-            "bit flip at {pos}"
-        );
+    for label in ["stream", "pipeline"] {
+        let decode = |s: &[u8]| -> Result<Vec<u8>, String> {
+            if label == "pipeline" {
+                stream_decode_pipeline(s)
+            } else {
+                stream_decode(s)
+            }
+        };
+        let cuts = (0..64).chain((64..enc.len()).step_by(97));
+        for cut in cuts {
+            let s = &enc[..cut];
+            assert_eq!(
+                decode(s),
+                crate::decode(s).map_err(|e| e.to_string()),
+                "{label}: truncated at {cut}"
+            );
+        }
+        for (k, pos) in (0..enc.len()).step_by(41).enumerate() {
+            let mut s = enc.clone();
+            s[pos] ^= 1 << (k % 8);
+            assert_eq!(
+                decode(&s),
+                crate::decode(&s).map_err(|e| e.to_string()),
+                "{label}: bit flip at {pos}"
+            );
+        }
     }
 }
 

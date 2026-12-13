@@ -134,6 +134,11 @@ impl<'a> Bits<'a> {
 
     /// True once more bits were consumed than the input holds: libbzip2 would
     /// have stopped and asked for more input before this point.
+    /// The input's byte length (cheap gate input for the pipeline).
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
     fn overrun(&self) -> bool {
         (self.pos as u64) * 8 - u64::from(self.cnt) > (self.data.len() as u64) * 8
     }
@@ -770,10 +775,17 @@ fn decode_stream_parallel(mut bits: Bits, check_crc: bool, w: &mut dyn Write) ->
     use std::sync::{Arc, Mutex};
 
     let workers = pipeline_workers();
-    if workers < 2 {
-        // The pre-pipeline shape (also this receipt's A/B knob).
+    // Streams that cannot hold two blocks gain nothing from the walk
+    // pipeline (one block's walk is the whole stream) and tiny streams pay
+    // the pipeline's spawn cost on sub-MiB members. Gate on the cheap
+    // bound (2 x the smallest possible block = 200 KB) before any parsing:
+    // the header stays the serial loop's first read.
+    if workers < 2 || bits.len() < 200_000 {
+        // The pre-pipeline shape (also this receipt's A/B knob). The
+        // serial loop's post-map (`Err(_) if bits.overrun()` -> MSG_EOF)
+        // lives in `decode_into`'s tail; the fallback returns through it.
         let mut none = None;
-        return decode_stream(
+        let res = decode_stream(
             &mut bits,
             &mut none,
             check_crc,
@@ -781,8 +793,11 @@ fn decode_stream_parallel(mut bits: Bits, check_crc: bool, w: &mut dyn Write) ->
                 w,
                 block: Vec::new(),
             },
-        )
-        .map(|_| ());
+        );
+        return match res {
+            Err(_) if bits.overrun() => Err(Bzippy2Error::Backend(MSG_EOF.into())),
+            r => r.map(|_| ()),
+        };
     }
 
     let (job_tx, job_rx) = mpsc::channel::<BlockJob>();
@@ -995,6 +1010,17 @@ pub(crate) fn decode_unchecked_crc(input: &[u8]) -> Bzippy2Result<Vec<u8>> {
         Dest::Whole(out) => out,
         Dest::Stream { .. } => unreachable!("decode_unchecked_crc streams into Dest::Whole"),
     })
+}
+
+/// Test hook: the pipelined loop regardless of stream size, so the
+/// damaged-stream gates keep covering the parallel path's error order
+/// after the small-stream size gate (`decode_stream_parallel`).
+#[cfg(test)]
+pub(crate) fn decode_stream_parallel_for_tests(
+    input: &[u8],
+    w: &mut dyn Write,
+) -> Bzippy2Result<()> {
+    decode_stream_parallel(Bits::new(input), true, w)
 }
 
 /// Where a stream's decoded bytes go.
