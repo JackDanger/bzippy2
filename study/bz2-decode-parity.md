@@ -105,11 +105,47 @@ the pipelined path itself; `cargo clippy --all-targets --all-features
 -D warnings`; `cargo fmt --check`. Worker count: `BZIPPY2_DECODE_WORKERS`
 (A/B knob, 0/1 = serial shape); default = cores − 1 capped at 3.
 
-## Census prove (decode-1 target)
+## Census prove (decode-1 target: decode ≤1.05, x ≤1.05, no encode regressions)
 
-(Rows land here from the `CENSUS_CODECS="lzma2 bzip2"` rerun: decode
-geomean ≤ 1.05, x ≤ 1.05, no encode regressions; plus the A/B row with
-`BZIPPY2_DECODE_WORKERS=1` on the same binary.)
+`CENSUS_CODECS="lzma2 bzip2" CENSUS_REPEAT=3 CENSUS_THREADS=4
+scripts/census/run.sh` through a 7zippy worktree patched over the
+standing engine-streaming pin (`.cargo/config.toml` `bzippy2 = { path =
+"…/bzippy2-audit" }`), 30/30 rows `ok`, every cross row ok, on the
+pipeline (then at the W=3 default):
+
+| lane | round-9 / control | pipeline (W=3) |
+|---|---:|---:|
+| bzip2 decode ours/best-7zz | 1.25 / 1.207 | **0.762** |
+| bzip2 x wall | 1.15 / 1.088 | **0.619** |
+| bzip2 encode ours/7zz | 0.419 / 0.523 | 0.406 |
+| lzma2 decode ours/best | (0.86–0.88 src band) | 0.996 |
+| lzma2 encode ours/7zz | 1.058 | 1.164 (band; engine untouched) |
+
+After the measured optimum (default W=2, small streams stay serial), the
+final-commit rerun (`CENSUS_CODECS=bzip2`, same lanes, 30/30 `ok`,
+60/60 cross `ok`):
+
+| lane | landing commit |
+|---|---:|
+| bzip2 decode ours/best-7zz | **0.719** (worst member 1.54, one load-burst row; strict-t1 0.536) |
+| bzip2 x wall | **0.670** |
+| bzip2 encode ours/7zz | 0.415 (baseline 0.419 — unchanged) |
+
+Per-member decode tables at `/tmp/jz-bz-{ctl2,after,after2,after3}/`
+(census.jsonl + receipt.md each; commands cited above). Worker A/B rows
+(same binary, W=1/2/3): W=2 lands 1.2–1.5× under the serial shape
+(data.json 295→241 ms, movie 697→528, osdb 346→257, sao 362→239); 3
+walkers oversubscribe the 4-core box, so the shipped default is 2.
+
+Standing levers not landed (receipt, no-go/follow-up):
+* the `-mmt` rows of 7zz swing 20–40% run-to-run with thread count and
+  are flat under `taskset -c 2` — the census pairing (ours-serial vs
+  best-of-4-threads) stays in the receipt as the standing note;
+* machine-level encode-side levers already receipted in
+  `STATUS.md`'s "remaining levers" (16×16 segmented MTF list, NEON
+  fixed-cost shift) stay open for the encode lane;
+* the small-member spawn cost disappears through the 200 KB gate:
+  engine.wasm 0.74×, symbols.dwarf 0.54× of best-7zz in the final run.
 
 ### Worker-count A/B (same binary, `BZIPPY2_DECODE_WORKERS=1/2/3`,
 medians of 5 `7zippy t` walls, locked, quiet window, 2026-12-13 01:55)
