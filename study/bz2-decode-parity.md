@@ -110,3 +110,19 @@ the pipelined path itself; `cargo clippy --all-targets --all-features
 (Rows land here from the `CENSUS_CODECS="lzma2 bzip2"` rerun: decode
 geomean ≤ 1.05, x ≤ 1.05, no encode regressions; plus the A/B row with
 `BZIPPY2_DECODE_WORKERS=1` on the same binary.)
+
+### Worker-count A/B (same binary, `BZIPPY2_DECODE_WORKERS=1/2/3`,
+medians of 5 `7zippy t` walls, locked, quiet window, 2026-12-13 01:55)
+
+| member | W=1 (serial) | W=2 (default) | W=3 |
+|---|---:|---:|---:|
+| data.json | 295.4 ms | **241.0** | 299.5 |
+| movie.mp4 | 697.0 | **527.9** | 821.7 |
+| osdb | 346.0 | **257.2** | 317.5 |
+| sao | 361.9 | **239.1** | 307.9 |
+
+W=2 lands 1.2–1.5× under the serial shape on every row; 3 walkers
+oversubscribe the 4-core box (the parser + drain thread still needs a
+core), so the shipped default is 2 and the census prove ran at the W=3
+default that the landing commit then replaced — the final-commit rows
+landing below.
