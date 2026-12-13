@@ -739,18 +739,16 @@ fn walk_job(mut job: BlockJob, tt: &mut HugeBuf) -> Result<BlockOut, Bzippy2Erro
 
 /// Walk-worker count for the pipelined streaming decode.
 /// `BZIPPY2_DECODE_WORKERS` overrides (0/1 = the serial shape) so the
-/// receipt's A/B rows run against one binary; default = cores minus the
-/// parser, capped at 3 walk workers.
+/// receipt's A/B rows run against one binary; default = 2 walkers on top
+/// of the parser thread (the measured optimum on this 4-core box: 3
+/// walkers oversubscribe the drain thread).
 fn pipeline_workers() -> usize {
     if let Ok(v) = std::env::var("BZIPPY2_DECODE_WORKERS") {
         if let Ok(n) = v.trim().parse::<usize>() {
             return n.clamp(0, 9);
         }
     }
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    (cores - 1).clamp(1, 3)
+    2
 }
 
 /// The pipelined streaming decode. The calling thread runs the serial
