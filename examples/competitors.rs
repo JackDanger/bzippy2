@@ -143,6 +143,7 @@ struct Args {
     skip_bz3: bool,
     dump: Option<String>,
     decode_only: bool,
+    skip_shapes: bool,
 }
 
 fn parse() -> Args {
@@ -155,6 +156,7 @@ fn parse() -> Args {
         skip_bz3: false,
         dump: None,
         decode_only: false,
+        skip_shapes: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -174,6 +176,7 @@ fn parse() -> Args {
             "--skip-bz3" => a.skip_bz3 = true,
             "--dump" => a.dump = Some(it.next().unwrap()),
             "--decode-only" => a.decode_only = true,
+            "--skip-shapes" => a.skip_shapes = true,
             _ => panic!("unknown arg {k}"),
         }
     }
@@ -208,8 +211,10 @@ fn main() {
             inputs.push((format!("text{mb}M/s{seed}"), text(mb << 20, seed)));
         }
     }
-    inputs.push(("rnd1M/s1".to_owned(), random(1 << 20, 1)));
-    inputs.push(("period1M/s1".to_owned(), periodic(1 << 20, 1)));
+    if !a.skip_shapes {
+        inputs.push(("rnd1M/s1".to_owned(), random(1 << 20, 1)));
+        inputs.push(("period1M/s1".to_owned(), periodic(1 << 20, 1)));
+    }
     for f in &a.files {
         let name = std::path::Path::new(f)
             .file_name()

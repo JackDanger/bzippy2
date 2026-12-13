@@ -629,24 +629,359 @@ pub(crate) fn decode_into(
     times: Option<&mut PhaseTimes>,
 ) -> Bzippy2Result<()> {
     let mut bits = Bits::new(input);
-    let mut local = times.as_ref().map(|_| PhaseTimes::default());
-    let res = decode_stream(
-        &mut bits,
-        &mut local,
-        true,
-        Dest::Stream {
-            w,
-            block: Vec::new(),
-        },
-    );
-    if let (Some(t), Some(l)) = (times, local) {
-        *t = l;
+    match times {
+        // The instrumented lane (phase-time bench callers) keeps the serial
+        // loop so `--phases` stays a per-stage timeline.
+        Some(_) => {
+            let mut local = Some(PhaseTimes::default());
+            let res = decode_stream(
+                &mut bits,
+                &mut local,
+                true,
+                Dest::Stream {
+                    w,
+                    block: Vec::new(),
+                },
+            );
+            if let (Some(t), Some(l)) = (times, local) {
+                *t = l;
+            }
+            match res {
+                Err(_) if bits.overrun() => Err(Bzippy2Error::Backend(MSG_EOF.into())),
+                r => r.map(|_| ()),
+            }
+        }
+        // The production lane runs the pipelined loop: block walks on
+        // workers while this thread parses the next block.
+        None => decode_stream_parallel(bits, true, w),
     }
-    match res {
-        // Anything found past the end of input is really "ran out of input".
-        Err(_) if bits.overrun() => Err(Bzippy2Error::Backend(MSG_EOF.into())),
-        r => r.map(|_| ()),
+}
+
+// ---------------------------------------------------------------- pipeline
+//
+// The streaming route's block walk runs on walk workers while the calling
+// thread parses the next block's entropy layer. Every other decision —
+// error classes, write boundaries, CRC gates, ordering — stays the serial
+// loop's, so `decode_streaming` callers (7zippy's one production path) get
+// the same bytes with fewer serial stalls.
+
+/// An entropy-parsed block waiting for its inverse BWT walk.
+///
+/// `Decoder::read_block` owns all bitstream parsing and MTF/RLE2 state
+/// (`seq_to_unseq`, selectors, the MTF list, group tables): that stage is a
+/// single serial scan of the compressed stream. Everything after — the link
+/// table build, the walk, RLE1 expansion, the block CRC — depends only on
+/// the block's own bytes, so it can run on a worker while the parser
+/// consumes the next block. Blocks are independent in the .bz2 layout.
+struct BlockJob {
+    /// Stream-order id the drain owes the caller.
+    idx: usize,
+    /// The block's last column (post-MTF/RLE2), walked in place.
+    ll: Box<[u8]>,
+    counts: [u32; 256],
+    orig_ptr: usize,
+    randomised: bool,
+    stored_crc: u32,
+    check: bool,
+}
+
+/// One walk worker's finished block.
+struct BlockOut {
+    out: Vec<u8>,
+    crc: u32,
+}
+
+/// The per-block walk stage: inverse BWT (the link table grows to the block
+/// in the worker's own huge-page buffer), optional legacy derandomisation,
+/// RLE1 expansion, the block CRC — the exact sequence `decode_stream` runs
+/// inline on the serial route. A CRC mismatch raises the same `data_err()`
+/// at this block's position, in stream order.
+fn walk_job(mut job: BlockJob, tt: &mut HugeBuf) -> Result<BlockOut, Bzippy2Error> {
+    let n = job.ll.len();
+    let mut cf = [0u32; 256];
+    let mut sum = 0u32;
+    for (c, &k) in cf.iter_mut().zip(job.counts.iter()) {
+        *c = sum;
+        sum += k;
     }
+    if tt.len() < n {
+        // Grows to the largest block seen in this stream, per worker.
+        *tt = HugeBuf::new(n);
+    }
+    // tt[j] = (i << 8) | L[i] where row j of the sorted matrix continues at
+    // row i: one load yields both the output byte and the next index.
+    let link = &mut tt.as_mut_slice()[..n];
+    for (i, &c) in job.ll.iter().enumerate() {
+        let j = cf[usize::from(c)];
+        cf[usize::from(c)] = j + 1;
+        link[j as usize] = ((i as u32) << 8) | u32::from(c);
+    }
+
+    // out[k] = L[T^(k+1)(orig)], exactly libbzip2's walk order.
+    let mut p = job.orig_ptr;
+    for o in job.ll.iter_mut() {
+        let v = link[p];
+        *o = v as u8;
+        p = (v >> 8) as usize;
+    }
+    let w = &mut job.ll;
+    if job.randomised {
+        derandomise(w);
+    }
+    let mut out = Vec::with_capacity(n / 2 + 32);
+    unrle1(w, &mut out)?;
+    let crc = !crc_update(u32::MAX, &out);
+    if job.check && crc != job.stored_crc {
+        return Err(data_err());
+    }
+    Ok(BlockOut { out, crc })
+}
+
+/// Walk-worker count for the pipelined streaming decode.
+/// `BZIPPY2_DECODE_WORKERS` overrides (0/1 = the serial shape) so the
+/// receipt's A/B rows run against one binary; default = cores minus the
+/// parser, capped at 3 walk workers.
+fn pipeline_workers() -> usize {
+    if let Ok(v) = std::env::var("BZIPPY2_DECODE_WORKERS") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            return n.clamp(0, 9);
+        }
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    (cores - 1).clamp(1, 3)
+}
+
+/// The pipelined streaming decode. The calling thread runs the serial
+/// bitstream scan (`read_block`: every symbol, the MTF list, selectors and
+/// group tables — shared across blocks in the .bz2 layout) and drains
+/// finished blocks **in stream order**; `workers` threads run the per-block
+/// walk stage (independent in the format). The bytes handed to `w`, the
+/// write boundaries (one `write_all` per block), the block and stream CRC
+/// checks, and accept/reject behaviour land exactly as the serial route's.
+/// A block failing at any stage aborts with the first error the serial loop
+/// would report; blocks after it are never written.
+///
+/// Back-pressure keeps the engine at block-window scale: no more than
+/// `workers + 1` blocks are ever unwritten or unwalked, so no stage grows
+/// with output size or block count (the knob-off contract).
+fn decode_stream_parallel(mut bits: Bits, check_crc: bool, w: &mut dyn Write) -> Bzippy2Result<()> {
+    use std::collections::BTreeMap;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+
+    let workers = pipeline_workers();
+    if workers < 2 {
+        // The pre-pipeline shape (also this receipt's A/B knob).
+        let mut none = None;
+        return decode_stream(
+            &mut bits,
+            &mut none,
+            check_crc,
+            Dest::Stream {
+                w,
+                block: Vec::new(),
+            },
+        )
+        .map(|_| ());
+    }
+
+    let (job_tx, job_rx) = mpsc::channel::<BlockJob>();
+    let fanout = Arc::new(Mutex::new(job_rx));
+    // `res_rx` is the ordered drain's only consumer; every send carries the
+    // block's stream id, so the window reassembles order.
+    let (res_tx, res_rx) = mpsc::channel::<(usize, Result<BlockOut, Bzippy2Error>)>();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let fanout = fanout.clone();
+            let res_tx = res_tx.clone();
+            scope.spawn(move || {
+                // One link window per worker, reused across the stream.
+                let mut tt = HugeBuf::new(0);
+                loop {
+                    let job = {
+                        let rx = fanout.lock().unwrap();
+                        rx.recv()
+                    };
+                    let job = match job {
+                        Ok(job) => job,
+                        Err(_) => return, // the parser dropped the sender
+                    };
+                    let idx = job.idx;
+                    if res_tx.send((idx, walk_job(job, &mut tt))).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(res_tx);
+        let mut job_tx = Some(job_tx); // the parser holds the only sender
+
+        // The serial loop maps every parse-side error to MSG_EOF once the
+        // bit reader ran past the input (empty and truncated streams land
+        // there rather than on `invalid data`); the pipeline mirrors it.
+        let parse_err = |e: Bzippy2Error, overrun: bool| {
+            if overrun {
+                Bzippy2Error::Backend(MSG_EOF.into())
+            } else {
+                e
+            }
+        };
+        for want in *b"BZh" {
+            if bits.get(8) != u32::from(want) {
+                return Err(parse_err(
+                    Bzippy2Error::Backend(MSG_MAGIC.into()),
+                    bits.overrun(),
+                ));
+            }
+        }
+        let level = bits.get(8);
+        if !(u32::from(b'1')..=u32::from(b'9')).contains(&level) {
+            return Err(parse_err(
+                Bzippy2Error::Backend(MSG_MAGIC.into()),
+                bits.overrun(),
+            ));
+        }
+        let block_max = (level - u32::from(b'0')) as usize * 100_000;
+        let mut dec = Decoder::new(block_max);
+        let mut combined = 0u32;
+
+        // Ordered-drain state.
+        let mut idx = 0usize; // next id the parse hands out
+        let mut next = 0usize; // next id the drain owes the caller
+        let mut window: BTreeMap<usize, Result<BlockOut, Bzippy2Error>> = BTreeMap::new();
+        // in-flight = dispatched minus written (bounded `workers + 1`)
+        let mut inflight = 0usize;
+        let mut parse_fail: Option<Bzippy2Error> = None;
+        let mut end_stored: Option<u32> = None;
+        let mut parsing = true;
+
+        loop {
+            // 1) drain the ordered frontier ad far as results allow.
+            let mut moved = true;
+            while moved {
+                moved = false;
+                if let Some(r) = window.remove(&next) {
+                    match r {
+                        Ok(out) => {
+                            combined = combined.rotate_left(1) ^ out.crc;
+                            w.write_all(&out.out)?;
+                            next += 1;
+                            inflight -= 1;
+                            moved = true;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+
+            // 2) parse one block while the pipeline has head-room.
+            if parsing && inflight < workers + 1 {
+                let magic = (u64::from(bits.get(24)) << 24) | u64::from(bits.get(24));
+                let stored_crc = bits.get(32);
+                match magic {
+                    0x1772_4538_5090 => {
+                        if bits.overrun() {
+                            return Err(Bzippy2Error::Backend(MSG_EOF.into()));
+                        }
+                        end_stored = Some(stored_crc);
+                        parsing = false;
+                        drop(job_tx.take());
+                    }
+                    0x3141_5926_5359 => {
+                        let parsed = match dec.read_block(&mut bits) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                parse_fail = Some(parse_err(e, bits.overrun()));
+                                drop(job_tx.take());
+                                break;
+                            }
+                        };
+                        let (n, orig_ptr, randomised, counts) = parsed;
+                        if parsing {
+                            if bits.overrun() {
+                                parse_fail = Some(Bzippy2Error::Backend(MSG_EOF.into()));
+                                parsing = false;
+                                drop(job_tx.take());
+                            } else if orig_ptr >= n {
+                                parse_fail = Some(data_err());
+                                parsing = false;
+                                drop(job_tx.take());
+                            } else {
+                                let job = BlockJob {
+                                    idx,
+                                    ll: dec.ll[..n].to_vec().into_boxed_slice(),
+                                    counts,
+                                    orig_ptr,
+                                    randomised,
+                                    stored_crc,
+                                    check: check_crc,
+                                };
+                                idx += 1;
+                                inflight += 1;
+                                if job_tx.as_ref().unwrap().send(job).is_err() {
+                                    // Workers gone: the writer failed and
+                                    // the drain already returned.
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        parse_fail = Some(parse_err(data_err(), bits.overrun()));
+                        parsing = false;
+                        drop(job_tx.take());
+                    }
+                }
+                continue;
+            }
+
+            // 3) terminal states once nothing is left in flight.
+            if inflight == 0 {
+                if let Some(e) = parse_fail.take() {
+                    return Err(e);
+                }
+                if let Some(stored) = end_stored {
+                    if check_crc && stored != combined {
+                        return Err(data_err());
+                    }
+                }
+                return Ok(());
+            }
+
+            // 4) nothing new to serve: wait for a worker result.
+            match res_rx.recv() {
+                Ok((i, r)) => {
+                    window.insert(i, r);
+                }
+                Err(_) => break, // workers gone; the loop ends below
+            }
+        }
+
+        // Workers gone: the parse recorded the first failure, or the stream
+        // finished. Anything still unwritten past the frontier followed a
+        // failed block and is never written (the serial loop's shape).
+        if let Some(e) = parse_fail.take() {
+            return Err(e);
+        }
+        if next != idx {
+            // Blocks dispatched but never served: the writer path tore the
+            // pipeline down; the drain already surfaced its error.
+            return Ok(());
+        }
+        if let Some(stored) = end_stored {
+            if check_crc && stored != combined {
+                return Err(data_err());
+            }
+        } else if end_stored.is_none() && parse_fail.is_none() && next > 0 {
+            // Disconnected with neither an end marker nor a failure: the
+            // input ran dry mid-stream.
+            return Err(Bzippy2Error::Backend(MSG_EOF.into()));
+        }
+        Ok(())
+    })
 }
 
 /// Test hook: decode without verifying block or stream CRCs.
